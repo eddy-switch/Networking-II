@@ -22,6 +22,8 @@ instalar la libreria sudo apt-get install libmariadb-dev libssl-dev
 #include <openssl/buffer.h>
 #include <sys/time.h>
 #include <ctype.h> // Para tolower
+#include <openssl/sha.h>
+#include <time.h> // Para generación de token
 
 #define PORT 8080
 #define BUFFER_SIZE 1024
@@ -42,6 +44,7 @@ typedef struct {
     struct sockaddr_in addr;
     char username[BUFFER_SIZE];
     int in_chat;
+    char token[33]; // Token para cada cliente
 } client_info_t;
 
 // Variables globales para manejar clientes en chat
@@ -91,6 +94,10 @@ int db_list_keys(int sockfd);
 void add_client_to_chat(client_info_t *cli);
 void remove_client_from_chat(int sockfd);
 void send_server_message(const char *message);
+
+// Funciones auxiliares para Reto 2
+int starts_with_ignore_case(const char *str, const char *prefix);
+void sha256_string(const char *str, char outputBuffer[65]);
 
 /**FUNCIÓN PRINCIPAL*/
 int main() {
@@ -852,6 +859,33 @@ void *server_db_interface(void *arg) {
     return NULL;
 }
 
+/* Función auxiliar para comparación case-insensitive */
+int starts_with_ignore_case(const char *str, const char *prefix) {
+    if (!str || !prefix) return 0;
+    
+    while (*prefix) {
+        if (tolower((unsigned char)*str) != tolower((unsigned char)*prefix)) 
+            return 0;
+        str++;
+        prefix++;
+    }
+    return 1;
+}
+
+/* Función para calcular SHA256 de un string */
+void sha256_string(const char *str, char outputBuffer[65]) {
+    unsigned char hash[SHA256_DIGEST_LENGTH];
+    SHA256_CTX sha256;
+    SHA256_Init(&sha256);
+    SHA256_Update(&sha256, str, strlen(str));
+    SHA256_Final(hash, &sha256);
+    
+    for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
+        sprintf(outputBuffer + (i * 2), "%02x", hash[i]);
+    }
+    outputBuffer[64] = 0;
+}
+
 /* Hilo que atiende a un cliente */
 void *handle_client(void *arg) {
     client_info_t *cli = (client_info_t*)arg;
@@ -895,6 +929,16 @@ void *handle_client(void *arg) {
     no_timeout.tv_sec = 0;
     no_timeout.tv_usec = 0;
     setsockopt(cli->sockfd, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout));
+
+    // Generar token aleatorio
+    srand(time(NULL) ^ getpid());
+    char token[33];
+    for (int i = 0; i < 32; i++) {
+        sprintf(token + i, "%x", rand() % 16);
+    }
+    token[32] = '\0';
+    strncpy(cli->token, token, sizeof(cli->token));
+    send_line(cli->sockfd, token); // Enviar token al cliente
 
     // loop del menú
     while (1) {
@@ -1063,11 +1107,11 @@ void *handle_client(void *arg) {
         } else if (strcmp(line, "3") == 0) {
             send_line(cli->sockfd, "SISTEMA CLAVE-VALOR");
             send_line(cli->sockfd, "Comandos disponibles:");
-            send_line(cli->sockfd, "SET <clave> <valor> - Almacenar valor");
-            send_line(cli->sockfd, "GET <clave> - Obtener valor");
-            send_line(cli->sockfd, "DEL <clave> - Eliminar clave");
-            send_line(cli->sockfd, "LIST - Listar todas las claves");
-            send_line(cli->sockfd, "STATS - Ver estadísticas de operaciones"); // <-- AGREGA ESTA LÍNEA
+            send_line(cli->sockfd, "SET <token> <clave> <valor> <hash> - Almacenar valor");
+            send_line(cli->sockfd, "GET <token> <clave> <hash> - Obtener valor");
+            send_line(cli->sockfd, "DEL <token> <clave> <hash> - Eliminar clave");
+            send_line(cli->sockfd, "LIST <token> <hash> - Listar todas las claves");
+            send_line(cli->sockfd, "STATS <token> <hash> - Ver estadísticas de operaciones");
             send_line(cli->sockfd, "EXIT - Volver al menú principal");
 
             while (1) {
@@ -1077,209 +1121,313 @@ void *handle_client(void *arg) {
                     if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
                     break;
                 }
+                
                 // Elimina espacios iniciales
                 char *cmd = line;
                 while (*cmd == ' ') cmd++;
+                
                 // Procesa comando insensible a mayúsculas
                 if (starts_with_ignore_case(cmd, "SET ")) {
                     struct timeval t1, t2;
-    gettimeofday(&t1, NULL);
+                    gettimeofday(&t1, NULL);
 
-    char *key = strtok(cmd + 4, " ");
-    char *value = strtok(NULL, "");
-    const char *operacion = "SET";
-    const char *clave = key ? key : "";
+                    char *token = strtok(cmd + 4, " ");
+                    char *key = strtok(NULL, " ");
+                    char *value = strtok(NULL, " ");
+                    char *hash = strtok(NULL, " ");
+                    
+                    if (!token || !key || !value || !hash) {
+                        send_line(cli->sockfd, "Uso: SET <token> <clave> <valor> <hash>");
+                        continue;
+                    }
+                    
+                    // Validar token primero
+                    if (strcmp(token, cli->token) != 0) {
+                        send_line(cli->sockfd, "ERROR: Token inválido.");
+                        continue;
+                    }
+                    
+                    // Validar hash - CONSTRUIR BIEN LA CADENA
+                    char concat[9000];
+                    // La cadena debe ser: token + clave + valor
+                    snprintf(concat, sizeof(concat), "%s%s%s", token, key, value);
+                    char expected_hash[65];
+                    sha256_string(concat, expected_hash);
+                    
+                    printf("DEBUG SET: Token=%s, Key=%s, Value=%s\n", token, key, value);
+                    printf("DEBUG SET: Hash recibido: %s\n", hash);
+                    printf("DEBUG SET: Hash esperado: %s\n", expected_hash);
+                    
+                    if (strcasecmp(hash, expected_hash) != 0) {
+                        send_line(cli->sockfd, "ERROR: Hash de integridad inválido.");
+                        continue;
+                    }
+                    
+                    int is_binary = 0;
+                    if (strncmp(value, "base64:", 7) == 0) {
+                        is_binary = 1;
+                        value += 7;
+                    }
+                    
+                    if (db_set_key(key, value, is_binary)) {
+                        send_line(cli->sockfd, "OK: Valor almacenado correctamente");
+                    } else {
+                        send_line(cli->sockfd, "ERROR: No se pudo almacenar el valor");
+                    }
 
-    if (!key || !value) {
-        send_line(cli->sockfd, "Uso: SET <clave> <valor>");
-    } else {
-        int is_binary = 0;
-        if (strncmp(value, "base64:", 7) == 0) {
-            is_binary = 1;
-            value += 7;
-        }
-        if (db_set_key(key, value, is_binary)) {
-            send_line(cli->sockfd, "OK: Valor almacenado correctamente");
-        } else {
-            send_line(cli->sockfd, "ERROR: No se pudo almacenar el valor");
-        }
-    }
+                    gettimeofday(&t2, NULL);
+                    int ms = (int)((t2.tv_sec - t1.tv_sec) * 1000 + (t2.tv_usec - t1.tv_usec) / 1000);
 
-    gettimeofday(&t2, NULL);
-    int ms = (int)((t2.tv_sec - t1.tv_sec) * 1000 + (t2.tv_usec - t1.tv_usec) / 1000);
-
-    MYSQL *log_conn = mysql_init(NULL);
-    if (mysql_real_connect(log_conn, DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, 0, NULL, 0)) {
-        char log_query[1024];
-        snprintf(log_query, sizeof(log_query),
-            "INSERT INTO auditoria (usuario, operacion, clave, tiempo_respuesta_ms) VALUES ('%s', '%s', '%s', %d)",
-            cli->username, operacion, clave, ms);
-        mysql_query(log_conn, log_query);
-        mysql_close(log_conn);
-    } else {
-        mysql_close(log_conn);
-    }
+                    MYSQL *log_conn = mysql_init(NULL);
+                    if (mysql_real_connect(log_conn, DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, 0, NULL, 0)) {
+                        char log_query[1024];
+                        snprintf(log_query, sizeof(log_query),
+                            "INSERT INTO auditoria (usuario, operacion, clave, tiempo_respuesta_ms) VALUES ('%s', 'SET', '%s', %d)",
+                            cli->username, key, ms);
+                        mysql_query(log_conn, log_query);
+                        mysql_close(log_conn);
+                    }
                 }
                 else if (starts_with_ignore_case(cmd, "GET ")) {
                     struct timeval t1, t2;
-    gettimeofday(&t1, NULL);
+                    gettimeofday(&t1, NULL);
 
-    char *key = strtok(cmd + 4, " ");
-    const char *operacion = "GET";
-    const char *clave = key ? key : "";
+                    char *token = strtok(cmd + 4, " ");
+                    char *key = strtok(NULL, " ");
+                    char *hash = strtok(NULL, " ");
+                    
+                    if (!token || strcmp(token, cli->token) != 0) {
+                        send_line(cli->sockfd, "ERROR: Token inválido.");
+                        continue;
+                    }
+                    if (!key || !hash) {
+                        send_line(cli->sockfd, "Uso: GET <token> <clave> <hash>");
+                        continue;
+                    }
+                    
+                    // Validar hash - para GET la cadena es: token + clave
+                    char concat[9000];
+                    snprintf(concat, sizeof(concat), "%s%s", token, key);
+                    char expected_hash[65];
+                    sha256_string(concat, expected_hash);
+                    
+                    printf("DEBUG GET: Token=%s, Key=%s\n", token, key);
+                    printf("DEBUG GET: Hash recibido: %s\n", hash);
+                    printf("DEBUG GET: Hash esperado: %s\n", expected_hash);
+                    
+                    if (strcasecmp(hash, expected_hash) != 0) {
+                        send_line(cli->sockfd, "ERROR: Hash de integridad inválido.");
+                        continue;
+                    }
+                    
+                    int is_binary = 0;
+                    char *value = db_get_key(key, &is_binary);
+                    if (value != NULL) {
+                        if (is_binary) {
+                            int decoded_length;
+                            unsigned char *decoded = base64_decode(value, &decoded_length);
+                            if (decoded != NULL) {
+                                char response[BUFFER_SIZE];
+                                snprintf(response, sizeof(response), "OK: Valor binario (%d bytes)", decoded_length);
+                                send_line(cli->sockfd, response);
+                                send_line(cli->sockfd, "BINARY_START");
+                                send_all(cli->sockfd, decoded, decoded_length);
+                                send_line(cli->sockfd, "BINARY_END");
+                                free(decoded);
+                            } else {
+                                send_line(cli->sockfd, "ERROR: No se pudo decodificar el valor binario");
+                            }
+                        } else {
+                            char response[BUFFER_SIZE];
+                            snprintf(response, sizeof(response), "OK: %s", value);
+                            send_line(cli->sockfd, response);
+                        }
+                        free(value);
+                    } else {
+                        send_line(cli->sockfd, "ERROR: Clave no encontrada");
+                    }
 
-    if (!key) {
-        send_line(cli->sockfd, "Uso: GET <clave>");
-    } else {
-        int is_binary = 0;
-        char *value = db_get_key(key, &is_binary);
-        if (value != NULL) {
-            if (is_binary) {
-                int decoded_length;
-                unsigned char *decoded = base64_decode(value, &decoded_length);
-                if (decoded != NULL) {
-                    char response[BUFFER_SIZE];
-                    snprintf(response, sizeof(response), "OK: Valor binario (%d bytes)", decoded_length);
-                    send_line(cli->sockfd, response);
-                    send_line(cli->sockfd, "BINARY_START");
-                    send_all(cli->sockfd, decoded, decoded_length);
-                    send_line(cli->sockfd, "BINARY_END");
-                    free(decoded);
-                } else {
-                    send_line(cli->sockfd, "ERROR: No se pudo decodificar el valor binario");
-                }
-            } else {
-                char response[BUFFER_SIZE];
-                snprintf(response, sizeof(response), "OK: %s", value);
-                send_line(cli->sockfd, response);
-            }
-            free(value);
-        } else {
-            send_line(cli->sockfd, "ERROR: Clave no encontrada");
-        }
-    }
+                    gettimeofday(&t2, NULL);
+                    int ms = (int)((t2.tv_sec - t1.tv_sec) * 1000 + (t2.tv_usec - t1.tv_usec) / 1000);
 
-    gettimeofday(&t2, NULL);
-    int ms = (int)((t2.tv_sec - t1.tv_sec) * 1000 + (t2.tv_usec - t1.tv_usec) / 1000);
-
-    MYSQL *log_conn = mysql_init(NULL);
-    if (mysql_real_connect(log_conn, DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, 0, NULL, 0)) {
-        char log_query[1024];
-        snprintf(log_query, sizeof(log_query),
-            "INSERT INTO auditoria (usuario, operacion, clave, tiempo_respuesta_ms) VALUES ('%s', '%s', '%s', %d)",
-            cli->username, operacion, clave, ms);
-        mysql_query(log_conn, log_query);
-        mysql_close(log_conn);
-    } else {
-        mysql_close(log_conn);
-    }
+                    MYSQL *log_conn = mysql_init(NULL);
+                    if (mysql_real_connect(log_conn, DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, 0, NULL, 0)) {
+                        char log_query[1024];
+                        snprintf(log_query, sizeof(log_query),
+                            "INSERT INTO auditoria (usuario, operacion, clave, tiempo_respuesta_ms) VALUES ('%s', 'GET', '%s', %d)",
+                            cli->username, key, ms);
+                        mysql_query(log_conn, log_query);
+                        mysql_close(log_conn);
+                    }
                 }
                 else if (starts_with_ignore_case(cmd, "DEL ")) {
                     struct timeval t1, t2;
-    gettimeofday(&t1, NULL);
+                    gettimeofday(&t1, NULL);
 
-    char *key = strtok(cmd + 4, " ");
-    const char *operacion = "DEL";
-    const char *clave = key ? key : "";
+                    char *token = strtok(cmd + 4, " ");
+                    char *key = strtok(NULL, " ");
+                    char *hash = strtok(NULL, " ");
+                    
+                    if (!token || strcmp(token, cli->token) != 0) {
+                        send_line(cli->sockfd, "ERROR: Token inválido.");
+                        continue;
+                    }
+                    if (!key || !hash) {
+                        send_line(cli->sockfd, "Uso: DEL <token> <clave> <hash>");
+                        continue;
+                    }
+                    
+                    // Validar hash - para DEL la cadena es: token + clave
+                    char concat[9000];
+                    snprintf(concat, sizeof(concat), "%s%s", token, key);
+                    char expected_hash[65];
+                    sha256_string(concat, expected_hash);
+                    
+                    printf("DEBUG DEL: Token=%s, Key=%s\n", token, key);
+                    printf("DEBUG DEL: Hash recibido: %s\n", hash);
+                    printf("DEBUG DEL: Hash esperado: %s\n", expected_hash);
+                    
+                    if (strcasecmp(hash, expected_hash) != 0) {
+                        send_line(cli->sockfd, "ERROR: Hash de integridad inválido.");
+                        continue;
+                    }
+                    
+                    int result = db_del_key(key);
+                    if (result > 0) {
+                        send_line(cli->sockfd, "OK: Clave eliminada correctamente");
+                    } else if (result == 0) {
+                        send_line(cli->sockfd, "ERROR: Clave no encontrada");
+                    } else {
+                        send_line(cli->sockfd, "ERROR: No se pudo eliminar la clave");
+                    }
 
-    if (!key) {
-        send_line(cli->sockfd, "Uso: DEL <clave>");
-    } else {
-        int result = db_del_key(key);
-        if (result > 0) {
-            send_line(cli->sockfd, "OK: Clave eliminada correctamente");
-        } else if (result == 0) {
-            send_line(cli->sockfd, "ERROR: Clave no encontrada");
-        } else {
-            send_line(cli->sockfd, "ERROR: No se pudo eliminar la clave");
-        }
-    }
+                    gettimeofday(&t2, NULL);
+                    int ms = (int)((t2.tv_sec - t1.tv_sec) * 1000 + (t2.tv_usec - t1.tv_usec) / 1000);
 
-    gettimeofday(&t2, NULL);
-    int ms = (int)((t2.tv_sec - t1.tv_sec) * 1000 + (t2.tv_usec - t1.tv_usec) / 1000);
-
-    MYSQL *log_conn = mysql_init(NULL);
-    if (mysql_real_connect(log_conn, DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, 0, NULL, 0)) {
-        char log_query[1024];
-        snprintf(log_query, sizeof(log_query),
-            "INSERT INTO auditoria (usuario, operacion, clave, tiempo_respuesta_ms) VALUES ('%s', '%s', '%s', %d)",
-            cli->username, operacion, clave, ms);
-        mysql_query(log_conn, log_query);
-        mysql_close(log_conn);
-    } else {
-        mysql_close(log_conn);
-    }
+                    MYSQL *log_conn = mysql_init(NULL);
+                    if (mysql_real_connect(log_conn, DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, 0, NULL, 0)) {
+                        char log_query[1024];
+                        snprintf(log_query, sizeof(log_query),
+                            "INSERT INTO auditoria (usuario, operacion, clave, tiempo_respuesta_ms) VALUES ('%s', 'DEL', '%s', %d)",
+                            cli->username, key, ms);
+                        mysql_query(log_conn, log_query);
+                        mysql_close(log_conn);
+                    }
                 }
-                else if (strcasecmp(cmd, "LIST") == 0) {
+                else if (starts_with_ignore_case(cmd, "LIST")) {
                     struct timeval t1, t2;
-    gettimeofday(&t1, NULL);
+                    gettimeofday(&t1, NULL);
 
-    db_list_keys(cli->sockfd);
+                    char *token = strtok(cmd + 4, " ");
+                    char *hash = strtok(NULL, " ");
+                    
+                    if (!token || strcmp(token, cli->token) != 0) {
+                        send_line(cli->sockfd, "ERROR: Token inválido.");
+                        continue;
+                    }
+                    if (!hash) {
+                        send_line(cli->sockfd, "Uso: LIST <token> <hash>");
+                        continue;
+                    }
+                    
+                    // Validar hash - para LIST la cadena es solo el token
+                    char expected_hash[65];
+                    sha256_string(token, expected_hash);
+                    
+                    printf("DEBUG LIST: Token=%s\n", token);
+                    printf("DEBUG LIST: Hash recibido: %s\n", hash);
+                    printf("DEBUG LIST: Hash esperado: %s\n", expected_hash);
+                    
+                    if (strcasecmp(hash, expected_hash) != 0) {
+                        send_line(cli->sockfd, "ERROR: Hash de integridad inválido.");
+                        continue;
+                    }
+                    
+                    db_list_keys(cli->sockfd);
 
-    gettimeofday(&t2, NULL);
-    int ms = (int)((t2.tv_sec - t1.tv_sec) * 1000 + (t2.tv_usec - t1.tv_usec) / 1000);
+                    gettimeofday(&t2, NULL);
+                    int ms = (int)((t2.tv_sec - t1.tv_sec) * 1000 + (t2.tv_usec - t1.tv_usec) / 1000);
 
-    MYSQL *log_conn = mysql_init(NULL);
-    if (mysql_real_connect(log_conn, DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, 0, NULL, 0)) {
-        char log_query[1024];
-        snprintf(log_query, sizeof(log_query),
-            "INSERT INTO auditoria (usuario, operacion, clave, tiempo_respuesta_ms) VALUES ('%s', 'LIST', '', %d)",
-            cli->username, ms);
-        mysql_query(log_conn, log_query);
-        mysql_close(log_conn);
-    } else {
-        mysql_close(log_conn);
-    }
+                    MYSQL *log_conn = mysql_init(NULL);
+                    if (mysql_real_connect(log_conn, DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, 0, NULL, 0)) {
+                        char log_query[1024];
+                        snprintf(log_query, sizeof(log_query),
+                            "INSERT INTO auditoria (usuario, operacion, clave, tiempo_respuesta_ms) VALUES ('%s', 'LIST', '', %d)",
+                            cli->username, ms);
+                        mysql_query(log_conn, log_query);
+                        mysql_close(log_conn);
+                    }
+                }
+                else if (starts_with_ignore_case(cmd, "STATS")) {
+                    struct timeval t1, t2;
+                    gettimeofday(&t1, NULL);
+
+                    char *token = strtok(cmd + 5, " ");
+                    char *hash = strtok(NULL, " ");
+                    
+                    if (!token || strcmp(token, cli->token) != 0) {
+                        send_line(cli->sockfd, "ERROR: Token inválido.");
+                        continue;
+                    }
+                    if (!hash) {
+                        send_line(cli->sockfd, "Uso: STATS <token> <hash>");
+                        continue;
+                    }
+                    
+                    // Validar hash - para STATS la cadena es solo el token
+                    char expected_hash[65];
+                    sha256_string(token, expected_hash);
+                    
+                    printf("DEBUG STATS: Token=%s\n", token);
+                    printf("DEBUG STATS: Hash recibido: %s\n", hash);
+                    printf("DEBUG STATS: Hash esperado: %s\n", expected_hash);
+                    
+                    if (strcasecmp(hash, expected_hash) != 0) {
+                        send_line(cli->sockfd, "ERROR: Hash de integridad inválido.");
+                        continue;
+                    }
+
+                    MYSQL *log_conn = mysql_init(NULL);
+                    if (!mysql_real_connect(log_conn, DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, 0, NULL, 0)) {
+                        send_line(cli->sockfd, "Error al conectar con la base de auditoría.");
+                        mysql_close(log_conn);
+                    } else {
+                        if (mysql_query(log_conn, "SELECT COUNT(*) FROM auditoria") == 0) {
+                            MYSQL_RES *res = mysql_store_result(log_conn);
+                            MYSQL_ROW row;
+                            if ((row = mysql_fetch_row(res))) {
+                                char stats[128];
+                                snprintf(stats, sizeof(stats), "Operaciones registradas: %s", row[0]);
+                                send_line(cli->sockfd, stats);
+                            }
+                            mysql_free_result(res);
+                        } else {
+                            send_line(cli->sockfd, "Error al consultar auditoría.");
+                        }
+                        mysql_close(log_conn);
+                    }
+
+                    gettimeofday(&t2, NULL);
+                    int ms = (int)((t2.tv_sec - t1.tv_sec) * 1000 + (t2.tv_usec - t1.tv_usec) / 1000);
+
+                    // Registrar auditoría para STATS
+                    log_conn = mysql_init(NULL);
+                    if (mysql_real_connect(log_conn, DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, 0, NULL, 0)) {
+                        char log_query[1024];
+                        snprintf(log_query, sizeof(log_query),
+                            "INSERT INTO auditoria (usuario, operacion, clave, tiempo_respuesta_ms) VALUES ('%s', 'STATS', '', %d)",
+                            cli->username, ms);
+                        mysql_query(log_conn, log_query);
+                        mysql_close(log_conn);
+                    }
                 }
                 else if (strcasecmp(cmd, "EXIT") == 0) {
                     send_line(cli->sockfd, "Volviendo al menú principal...");
                     break;
                 }
-                else if (strcasecmp(cmd, "STATS") == 0) {
-                    struct timeval t1, t2;
-    gettimeofday(&t1, NULL);
-
-    MYSQL *log_conn = mysql_init(NULL);
-    if (!mysql_real_connect(log_conn, DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, 0, NULL, 0)) {
-        send_line(cli->sockfd, "Error al conectar con la base de auditoría.");
-        mysql_close(log_conn);
-    } else {
-        if (mysql_query(log_conn, "SELECT COUNT(*) FROM auditoria") == 0) {
-            MYSQL_RES *res = mysql_store_result(log_conn);
-            MYSQL_ROW row;
-            if ((row = mysql_fetch_row(res))) {
-                char stats[128];
-                snprintf(stats, sizeof(stats), "Operaciones registradas: %s", row[0]);
-                send_line(cli->sockfd, stats);
-            }
-            mysql_free_result(res);
-        } else {
-            send_line(cli->sockfd, "Error al consultar auditoría.");
-        }
-        mysql_close(log_conn);
-    }
-
-    gettimeofday(&t2, NULL);
-    int ms = (int)((t2.tv_sec - t1.tv_sec) * 1000 + (t2.tv_usec - t1.tv_usec) / 1000);
-
-    // Registrar auditoría para STATS
-    log_conn = mysql_init(NULL);
-    if (mysql_real_connect(log_conn, DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, 0, NULL, 0)) {
-        char log_query[1024];
-        snprintf(log_query, sizeof(log_query),
-            "INSERT INTO auditoria (usuario, operacion, clave, tiempo_respuesta_ms) VALUES ('%s', 'STATS', '', %d)",
-            cli->username, ms);
-        mysql_query(log_conn, log_query);
-        mysql_close(log_conn);
-    } else {
-        mysql_close(log_conn);
-    }
-                }
                 else {
-                    send_line(cli->sockfd, "Comando no reconocido. Use SET, GET, DEL, LIST o EXIT");
+                    send_line(cli->sockfd, "Comando no reconocido. Use SET, GET, DEL, LIST, STATS o EXIT");
                 }
-                // Mueve el prompt aquí, después de procesar el comando
-                // send_line(cli->sockfd, "Ingrese comando:"); // <-- QUITA ESTA LÍNEA DEL INICIO DEL WHILE
             }
         } else if (strcmp(line, "0") == 0) {
             send_line(cli->sockfd, "Cerrando conexión. Hasta luego.");
@@ -1299,13 +1447,4 @@ cleanup:
            ntohs(cli->addr.sin_port));
     free(cli);
     return NULL;
-}
-
-int starts_with_ignore_case(const char *str, const char *prefix) {
-    while (*prefix) {
-        if (tolower((unsigned char)*str) != tolower((unsigned char)*prefix)) return 0;
-        str++;
-        prefix++;
-    }
-    return 1;
 }

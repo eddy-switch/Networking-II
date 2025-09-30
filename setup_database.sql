@@ -108,3 +108,11 @@ INSERT INTO usuarios (username, password, fecha_creacion) VALUES
 
 -- Verificar la inserción
 SELECT COUNT(*) as total_usuarios FROM usuarios;
+
+CREATE TABLE key_value_store (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    clave VARCHAR(255) NOT NULL UNIQUE,
+    valor TEXT,
+    es_binario TINYINT(1) DEFAULT 0,
+    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
