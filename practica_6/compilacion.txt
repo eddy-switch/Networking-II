@@ -1,0 +1,12 @@
+
+gcc server_6.c -o server -lpthread -lmariadb -lssl -lcrypto
+gcc cliente.c -o cliente -lssl -lcrypto
+sudo apt-get install libssl-dev
+GRANT ALL PRIVILEGES ON practica3.* TO 'practica3_user'@'localhost';
+FLUSH PRIVILEGES;
+
+
+///
+GET HASH: 467f808127dce54f13870a8666df4cb8 CLAVESOTA HOLAAA e7dc997380e16950f211f16290bfa18b86917d350562840fed068362a0d09195
+LIST HASH: 4e461003badf263f06285c5a287eddfcbf2d228839a8babe65478368b3e83bb6
+
